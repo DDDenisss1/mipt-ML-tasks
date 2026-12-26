@@ -1,4 +1,4 @@
-# 🎓 mipt-ml-tasks
+# 🎓 mipt-ML-tasks
 
 > **Учебные задачи по курсу "Машинное обучение на больших объемах данных"**  
 > ФПМИ МФТИ, 2026 | ДПО «Разработчик Big Data»
@@ -9,6 +9,9 @@
 [![SciPy](https://img.shields.io/badge/SciPy-1.17.0-blue)](https://scipy.org/)
 [![implicit](https://img.shields.io/badge/implicit-0.7.3-orange)](https://github.com/benfred/implicit)
 [![scikit-learn](https://img.shields.io/badge/scikit--learn-1.8.0-orange)](https://scikit-learn.org/)
+[![pytest](https://img.shields.io/badge/pytest-8.3.5-green)](https://docs.pytest.org/)
+
+Версии библиотек соответствуют `requirements.txt` и `requirements-dev.txt`; Python 3.12 — проверенное окружение.
 
 ---
 
@@ -33,7 +36,7 @@
 
 | Проект | Реализация | Результат из учебного отчёта |
 |---|---|---|
-| [RecSys 01 — ранжирование](RecSys/01/) | EASE, Item-Item KNN, implicit ALS, ансамбль оценок | Private NDCG 0.97082 против 0.94016 (LightFM) |
+| [RecSys 01 — ранжирование](RecSys/01/) | EASE, Item-Item KNN, implicit ALS, ансамбль оценок | Private NDCG 0.97082 против 0.94016 (LightFM; +0.03066) |
 | [RecSys 02 — A/B-эксперимент](RecSys/02/) | User-Based CF, ALS, Flask/Redis, статистика Уэлча | +16.50% к средней длительности сессии против User-Based в симуляторе |
 
 [Чему я научился](RecSys/README.md) — подробное описание подходов и инженерных навыков.
@@ -73,7 +76,7 @@ python -m pytest tests -q
 
 💬 Обсуждать подходы и архитектуры
 
-⭐ Знакомиться с репозиторием и обсуждать учебные подходы
+⭐ Добавлять репозиторий в избранное
 
 
 ## ❌ Что нельзя делать
