@@ -1,7 +1,10 @@
+import argparse
+from pathlib import Path
+
 import numpy as np
-import pandas as pd
-import scipy.sparse as sp
 from implicit.als import AlternatingLeastSquares
+
+from data_utils import load_interactions, write_submission
 
 THR = 0.87
 FACTORS = 32
@@ -9,50 +12,45 @@ REGULARIZATION = 0.25
 ITERATIONS = 120
 CONFIDENCE = 400.0
 
-train = pd.read_csv("train.csv")
-test = pd.read_csv("test.csv")
+HERE = Path(__file__).resolve().parent
 
-pos = train[train["time"] > THR].copy()
 
-users = np.sort(train["user"].unique())
-items = np.sort(train["track"].unique())
+def als_scores(matrix, user_idx, item_idx):
+    scores = np.zeros(len(user_idx), dtype=np.float64)
+    if matrix.nnz == 0:
+        return scores
 
-u_map = {u: i for i, u in enumerate(users)}
-i_map = {t: i for i, t in enumerate(items)}
+    model = AlternatingLeastSquares(
+        factors=FACTORS,
+        regularization=REGULARIZATION,
+        iterations=ITERATIONS,
+        random_state=42,
+        num_threads=2,
+    )
+    # implicit >= 0.5 expects a user-item matrix, not its transpose.
+    model.fit((matrix * CONFIDENCE).tocsr(), show_progress=False)
 
-rows = pos["user"].map(u_map).to_numpy()
-cols = pos["track"].map(i_map).to_numpy()
+    # Unknown users/tracks have no learned factors; use a neutral score.
+    known = (user_idx >= 0) & (item_idx >= 0)
+    scores[known] = np.sum(
+        model.user_factors[user_idx[known]] * model.item_factors[item_idx[known]],
+        axis=1,
+    )
+    return scores
 
-X = sp.csr_matrix(
-    (np.ones(len(pos), dtype=np.float32), (rows, cols)),
-    shape=(len(users), len(items)),
-    dtype=np.float32,
-)
-X.data[:] = 1.0
-X.eliminate_zeros()
 
-item_users = (X.T * CONFIDENCE).tocsr()
+def main():
+    parser = argparse.ArgumentParser(description="Implicit ALS candidate scoring")
+    parser.add_argument("--train", type=Path, default=HERE / "train_sample.csv")
+    parser.add_argument("--test", type=Path, default=HERE / "test_sample.csv")
+    parser.add_argument("--output", type=Path, default=Path("submission_als.csv"))
+    parser.add_argument("--threshold", type=float, default=THR)
+    args = parser.parse_args()
+    if not np.isfinite(args.threshold):
+        parser.error("--threshold must be finite")
+    matrix, test, tu, ti = load_interactions(args.train, args.test, args.threshold)
+    write_submission(test, als_scores(matrix, tu, ti), args.output)
 
-model = AlternatingLeastSquares(
-    factors=FACTORS,
-    regularization=REGULARIZATION,
-    iterations=ITERATIONS,
-    random_state=42,
-)
-model.fit(item_users)
 
-tu = test["user"].map(u_map).to_numpy()
-ti = test["track"].map(i_map).to_numpy()
-
-scores = np.sum(
-    model.item_factors[tu] * model.user_factors[ti],
-    axis=1,
-)
-
-submission = test.copy()
-submission["score"] = scores
-submission[["user", "track", "score"]].to_csv(
-    "submission_als.csv", index=False
-)
-
-print("Saved submission_als.csv")
+if __name__ == "__main__":
+    main()

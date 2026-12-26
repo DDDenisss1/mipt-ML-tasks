@@ -1,3 +1,4 @@
+import argparse
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -16,19 +17,28 @@ BATCH_SIZE = 32
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Train User-Based on Botify interaction logs")
+    parser.add_argument("--data", type=Path, default=DATA_DIR)
+    parser.add_argument("--catalog", type=Path, default=CATALOG_PATH)
+    parser.add_argument("--output", type=Path, default=OUTPUT_PATH)
+    args = parser.parse_args()
+
     # Загружаем идентификаторы треков из каталога Botify
-    with CATALOG_PATH.open(encoding="utf-8") as f:
+    with args.catalog.open(encoding="utf-8") as f:
         catalog = {
             int(json.loads(line)["track"])
             for line in f
             if line.strip()
         }
 
+    if not catalog:
+        raise ValueError("Track catalog is empty")
+
     user_stats = defaultdict(lambda: [0.0, 0])
     interactions = []
     popularity = Counter()
 
-    for path in sorted(DATA_DIR.glob("recommender_*.json")):
+    for path in sorted(args.data.glob("recommender_*.json")):
         print(f"Чтение {path}")
 
         with path.open(encoding="utf-8") as f:
@@ -45,11 +55,16 @@ def main():
                     continue
 
                 listen_time = float(listen_time)
+                if not np.isfinite(listen_time) or listen_time < 0:
+                    raise ValueError(f"Invalid listening time in {path}")
 
                 interactions.append((user, track, listen_time))
                 user_stats[user][0] += listen_time
                 user_stats[user][1] += 1
                 popularity[track] += listen_time
+
+    if not interactions:
+        raise ValueError(f"No valid interactions in {args.data}/recommender_*.json")
 
     users = sorted(user_stats)
     tracks = sorted(catalog)
@@ -108,10 +123,10 @@ def main():
     ]
     popular_tracks += sorted(catalog - set(popular_tracks))
 
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
 
     # Обработка пользователей блоками
-    with OUTPUT_PATH.open("w", encoding="utf-8") as out:
+    with args.output.open("w", encoding="utf-8") as out:
         for start in range(0, len(users), BATCH_SIZE):
             end = min(start + BATCH_SIZE, len(users))
 
@@ -136,7 +151,7 @@ def main():
                     if score > 0 and tracks[idx] not in listened[user]
                 ]
 
-                candidates.sort(key=lambda x: x[1], reverse=True)
+                candidates.sort(key=lambda x: (-x[1], x[0]))
 
                 recommendations = [
                     track for track, _ in candidates[:TOP_N]
@@ -165,7 +180,7 @@ def main():
             if end % 1000 < BATCH_SIZE or end == len(users):
                 print(f"Обработано пользователей: {end}/{len(users)}")
 
-    print(f"Готово: {OUTPUT_PATH}")
+    print(f"Готово: {args.output}")
 
 
 if __name__ == "__main__":
