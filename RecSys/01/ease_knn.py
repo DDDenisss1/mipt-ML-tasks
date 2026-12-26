@@ -1,74 +1,27 @@
-import sys
+import argparse
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-LAM = float(sys.argv[1]) if len(sys.argv) > 1 else 2400.0
-THR = float(sys.argv[2]) if len(sys.argv) > 2 else 0.87
-ALPHA = float(sys.argv[3]) if len(sys.argv) > 3 else 0.15
-BETA = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+from data_utils import load_interactions, write_submission
 
 K = 200
-ALS_FILE = "submission_als.csv"
+HERE = Path(__file__).resolve().parent
 
-if not 0.0 <= ALPHA <= 1.0:
-    raise ValueError("ALPHA must be between 0 and 1")
-
-if not 0.0 <= BETA <= 1.0:
-    raise ValueError("BETA must be between 0 and 1")
-
-train = pd.read_csv("train.csv")
-test = pd.read_csv("test.csv")
-
-required_train = {"user", "track", "time"}
-required_test = {"user", "track"}
-
-if not required_train.issubset(train.columns):
-    raise ValueError("train.csv must contain user, track, time")
-
-if not required_test.issubset(test.columns):
-    raise ValueError("test.csv must contain user, track")
-
-pos = train[train["time"] > THR].copy()
-
-# Построение отображений для всех пользователей и треков из обучающей выборки
-uniq_u = np.sort(train["user"].unique())
-uniq_i = np.sort(train["track"].unique())
-
-u_pos = {u: k for k, u in enumerate(uniq_u)}
-i_pos = {t: k for k, t in enumerate(uniq_i)}
-
-# Построение бинарной матрицы user-item
-def build_matrix(df):
-    r = df["user"].map(u_pos).to_numpy()
-    c = df["track"].map(i_pos).to_numpy()
-
-    if pd.isna(r).any() or pd.isna(c).any():
-        raise ValueError("Unknown user or track while building matrix")
-
-    X = sp.csr_matrix(
-        (
-            np.ones(len(df), dtype=np.float32),
-            (r, c),
-        ),
-        shape=(len(uniq_u), len(uniq_i)),
-        dtype=np.float32,
-    )
-
-    # Бинарные взаимодействия; повторные взаимодействия считаются один раз
-    X.data[:] = 1.0
-    X.eliminate_zeros()
-    return X
 
 def standardize(x):
     x = np.asarray(x, dtype=np.float64)
     std = x.std()
     if std > 0:
         return (x - x.mean()) / std
-    return x
+    return np.zeros_like(x)
 
-# EASE
+
 def ease(X, lam):
+    if not np.isfinite(lam) or lam <= 0:
+        raise ValueError("LAM must be positive")
     G = (X.T @ X).toarray().astype(np.float64)
     G[np.diag_indices_from(G)] += lam
     P = np.linalg.inv(G)
@@ -76,148 +29,90 @@ def ease(X, lam):
     np.fill_diagonal(B, 0.0)
     return B
 
-# Обучение EASE
-print(f"Training EASE: LAM={LAM}, THR={THR}")
 
-X = build_matrix(pos)
-B_ease = ease(X, LAM)
-S_ease = (X @ B_ease).astype(np.float32)
+def item_knn(X, k=K):
+    C = (X.T @ X).tocsr()
+    C.setdiag(0)
+    C.eliminate_zeros()
+    item_freq = np.asarray(X.sum(axis=0)).ravel()
+    D = sp.diags(1.0 / np.sqrt(np.maximum(item_freq, 1.0)))
+    C = (D @ C @ D).tocsr()
 
-tu = test["user"].map(u_pos).to_numpy()
-ti = test["track"].map(i_pos).to_numpy()
-
-if pd.isna(tu).any() or pd.isna(ti).any():
-    raise ValueError("Test contains users or tracks absent from training")
-
-ease_scores = np.asarray(S_ease[tu, ti]).ravel()
-ease_scores = standardize(ease_scores)
-
-# Item-Item KNN
-print(f"Building Item-Item KNN: K={K}")
-
-C = (X.T @ X).tocsr().astype(np.float32)
-C.setdiag(0)
-C.eliminate_zeros()
-
-item_freq = np.asarray(X.sum(axis=0)).ravel().astype(np.float32)
-inv_freq = 1.0 / np.sqrt(np.maximum(item_freq, 1.0))
-
-D = sp.diags(inv_freq)
-C = (D @ C @ D).tocsr()
-
-rows = []
-cols = []
-vals = []
-
-for i in range(C.shape[0]):
-    start, end = C.indptr[i], C.indptr[i + 1]
-    row_cols = C.indices[start:end]
-    row_vals = C.data[start:end]
-
-    if len(row_vals) > K:
-        idx = np.argpartition(row_vals, -K)[-K:]
-        row_cols = row_cols[idx]
-        row_vals = row_vals[idx]
-
-    rows.extend([i] * len(row_cols))
-    cols.extend(row_cols)
-    vals.extend(row_vals)
-
-W = sp.csr_matrix(
-    (
-        np.asarray(vals, dtype=np.float32),
-        (
-            np.asarray(rows, dtype=np.int32),
-            np.asarray(cols, dtype=np.int32),
-        ),
-    ),
-    shape=C.shape,
-)
-
-S_knn = X @ W
-knn_scores = np.asarray(S_knn[tu, ti]).ravel()
-knn_scores = standardize(knn_scores)
-
-# EASE + KNN
-final_scores = (
-    (1.0 - ALPHA) * ease_scores
-    + ALPHA * knn_scores
-)
+    rows, cols, vals = [], [], []
+    for i in range(C.shape[0]):
+        start, end = C.indptr[i:i + 2]
+        row_cols = C.indices[start:end]
+        row_vals = C.data[start:end]
+        if len(row_vals) > k:
+            idx = np.lexsort((row_cols, -row_vals))[:k]
+            row_cols, row_vals = row_cols[idx], row_vals[idx]
+        rows.extend([i] * len(row_cols))
+        cols.extend(row_cols)
+        vals.extend(row_vals)
+    return sp.csr_matrix((vals, (rows, cols)), shape=C.shape, dtype=np.float32)
 
 
-# Добавление ALS 
-if BETA > 0:
-    print(f"Loading ALS predictions: {ALS_FILE}")
+def candidate_scores(X, weights, users, items):
+    # Score only requested pairs, avoiding a dense user-by-item score matrix.
+    scores = np.zeros(len(users), dtype=np.float64)
+    known = np.flatnonzero((users >= 0) & (items >= 0))
+    order = known[np.argsort(users[known], kind="stable")]
+    boundaries = np.flatnonzero(np.diff(users[order])) + 1
+    for idx in np.split(order, boundaries):
+        if not len(idx):
+            continue
+        values = X[users[idx[0]]] @ weights[:, items[idx]]
+        if sp.issparse(values):
+            values = values.toarray()
+        scores[idx] = np.asarray(values).ravel()
+    return scores
 
-    als_sub = pd.read_csv(ALS_FILE)
 
-    required_als = {"user", "track", "score"}
+def load_als_scores(path, test):
+    als = pd.read_csv(path, dtype={"user": str, "track": str})
+    if not {"user", "track", "score"}.issubset(als.columns):
+        raise ValueError("ALS predictions must contain user, track, score")
+    if als[["user", "track", "score"]].isna().any().any():
+        raise ValueError("ALS predictions contain missing values")
+    als["score"] = pd.to_numeric(als["score"], errors="raise")
+    if not np.isfinite(als["score"]).all():
+        raise ValueError("ALS predictions contain non-finite scores")
+    series = als.groupby(["user", "track"], sort=False)["score"].mean()
+    values = series.reindex(pd.MultiIndex.from_frame(test[["user", "track"]])).to_numpy()
+    if not np.isfinite(values).all():
+        raise ValueError("Test rows have missing or invalid ALS scores")
+    return values
 
-    if not required_als.issubset(als_sub.columns):
-        raise ValueError(
-            f"{ALS_FILE} must contain columns: user, track, score"
-        )
 
-    if als_sub[["user", "track", "score"]].isna().any().any():
-        raise ValueError(f"{ALS_FILE} contains missing values")
+def main():
+    parser = argparse.ArgumentParser(description="EASE + Item-KNN + optional ALS")
+    parser.add_argument("lam", type=float, nargs="?", default=2400.0)
+    parser.add_argument("thr", type=float, nargs="?", default=0.87)
+    parser.add_argument("alpha", type=float, nargs="?", default=0.15)
+    parser.add_argument("beta", type=float, nargs="?", default=0.0)
+    parser.add_argument("--train", type=Path, default=HERE / "train_sample.csv")
+    parser.add_argument("--test", type=Path, default=HERE / "test_sample.csv")
+    parser.add_argument("--als-file", type=Path, default=Path("submission_als.csv"))
+    parser.add_argument("--output", type=Path, default=Path("submission_ensemble.csv"))
+    args = parser.parse_args()
+    if not np.isfinite(args.thr):
+        parser.error("THR must be finite")
+    if not 0 <= args.alpha <= 1 or not 0 <= args.beta <= 1:
+        parser.error("ALPHA and BETA must be between 0 and 1")
 
-    # Усреднение повторных предсказаний для одинаковых пар user-track
-    als_sub = (
-        als_sub.groupby(
-            ["user", "track"],
-            as_index=False,
-            sort=False,
-        )["score"]
-        .mean()
-    )
+    X, test, tu, ti = load_interactions(args.train, args.test, args.thr)
+    print(f"Training EASE: LAM={args.lam}, THR={args.thr}")
+    ease_scores = standardize(candidate_scores(X, ease(X, args.lam), tu, ti))
+    print(f"Building Item-Item KNN: K={K}")
+    knn_scores = standardize(candidate_scores(X, item_knn(X), tu, ti))
 
-    # Использование MultiIndex для выравнивания предсказаний ALS с тестовыми парами
-    als_index = pd.MultiIndex.from_frame(
-        als_sub[["user", "track"]]
-    )
+    final_scores = (1 - args.alpha) * ease_scores + args.alpha * knn_scores
+    if args.beta > 0:
+        als = standardize(load_als_scores(args.als_file, test))
+        final_scores = (1 - args.beta) * standardize(final_scores) + args.beta * als
 
-    test_index = pd.MultiIndex.from_frame(
-        test[["user", "track"]]
-    )
+    write_submission(test, final_scores, args.output)
 
-    als_series = pd.Series(
-        als_sub["score"].to_numpy(dtype=np.float64),
-        index=als_index,
-    )
 
-    als_scores = als_series.reindex(test_index).to_numpy()
-
-    if not np.isfinite(als_scores).all():
-        missing = int((~np.isfinite(als_scores)).sum())
-        raise ValueError(
-            f"{missing} test rows have missing or invalid ALS scores"
-        )
-
-    als_scores = standardize(als_scores)
-    final_scores = (
-        (1.0 - BETA) * standardize(final_scores)
-        + BETA * als_scores
-    )
-
-# submission
-if not np.isfinite(final_scores).all():
-    raise ValueError("Final scores contain NaN or infinite values")
-
-submission = test.copy()
-submission["score"] = final_scores
-
-out = (
-    f"CONFIDENCE_400.0_factors_32_ITERATIONS_120.csv"
-)
-
-submission[["user", "track", "score"]].to_csv(
-    out,
-    index=False,
-)
-
-print(f"Saved {out}")
-print(
-    f"Parameters: LAM={LAM}, THR={THR}, "
-    f"K={K}, ALPHA={ALPHA}, BETA={BETA}"
-)
-print(f"Rows written: {len(submission)}")
+if __name__ == "__main__":
+    main()

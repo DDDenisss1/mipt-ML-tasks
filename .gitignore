@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+*.log
+train.csv
+test.csv
+submission_als.csv
+submission_ensemble.csv
+CONFIDENCE_*.csv
+data_train/
+data_ab/
+botify/
+config.json
+results/

@@ -1,3 +1,4 @@
+import argparse
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -22,21 +23,23 @@ MIN_TIME = 0.2
 SEED = 42
 
 
-def load_data():
+def load_data(data_dir, catalog_path):
     # Загружаем каталог треков
-    with CATALOG_PATH.open(encoding="utf-8") as f:
+    with catalog_path.open(encoding="utf-8") as f:
         tracks = sorted({
             int(json.loads(line)["track"])
             for line in f
             if line.strip()
         })
 
+    if not tracks:
+        raise ValueError("Track catalog is empty")
     track_set = set(tracks)
     interactions = []
     popularity = Counter()
 
     # Объединяем обучающие логи из двух контейнеров Botify
-    for path in sorted(DATA_DIR.glob("recommender_*.json")):
+    for path in sorted(data_dir.glob("recommender_*.json")):
         print(f"Чтение: {path}")
 
         with path.open(encoding="utf-8") as f:
@@ -54,17 +57,27 @@ def load_data():
                     continue
 
                 listen_time = float(listen_time)
+                if not np.isfinite(listen_time) or listen_time < 0:
+                    raise ValueError(f"Invalid listening time in {path}")
 
                 interactions.append((user, track, listen_time))
 
                 if listen_time > MIN_TIME:
                     popularity[track] += listen_time
 
+    if not interactions:
+        raise ValueError(f"No valid interactions in {data_dir}/recommender_*.json")
     return tracks, interactions, popularity
 
 
 def main():
-    tracks, interactions, popularity = load_data()
+    parser = argparse.ArgumentParser(description="Train ALS on Botify interaction logs")
+    parser.add_argument("--data", type=Path, default=DATA_DIR)
+    parser.add_argument("--catalog", type=Path, default=CATALOG_PATH)
+    parser.add_argument("--output", type=Path, default=OUTPUT_PATH)
+    args = parser.parse_args()
+    tracks, interactions, popularity = load_data(args.data, args.catalog)
+    top_n = min(TOP_N, len(tracks))
 
     users = sorted({
         user for user, _, _ in interactions
@@ -118,6 +131,9 @@ def main():
 
     print("Положительных пар:", user_items.nnz)
 
+    if user_items.nnz == 0:
+        raise ValueError("No positive interactions above MIN_TIME")
+
     print("Обучение ALS...")
 
     model = AlternatingLeastSquares(
@@ -151,13 +167,13 @@ def main():
         if track not in popular_set
     )
 
-    OUTPUT_PATH.parent.mkdir(
+    args.output.parent.mkdir(
         parents=True, exist_ok=True
     )
 
     print("Формирование рекомендаций...")
 
-    with OUTPUT_PATH.open("w", encoding="utf-8") as out:
+    with args.output.open("w", encoding="utf-8") as out:
         for start in range(0, len(users), BATCH_SIZE):
             end = min(start + BATCH_SIZE, len(users))
 
@@ -172,23 +188,23 @@ def main():
                 for track in listened[user]:
                     user_scores[track_to_idx[track]] = -np.inf
 
-                top_indices = np.argpartition(
-                    user_scores, -TOP_N
-                )[-TOP_N:]
-
-                top_indices = top_indices[
-                    np.argsort(user_scores[top_indices])[::-1]
-                ]
-
-                recommendations = [
-                    tracks[idx]
-                    for idx in top_indices
-                    if np.isfinite(user_scores[idx])
-                ]
+                # Do not rank random/empty factors when a user has no positive signal.
+                recommendations = []
+                if user_items[user_to_idx[user]].nnz:
+                    # Select only top_n candidates before sorting.
+                    top_indices = np.argpartition(-user_scores, top_n - 1)[:top_n]
+                    top_indices = top_indices[
+                        np.lexsort((top_indices, -user_scores[top_indices]))
+                    ]
+                    recommendations = [
+                        tracks[idx]
+                        for idx in top_indices
+                        if np.isfinite(user_scores[idx])
+                    ]
 
                 # Если рекомендаций недостаточно, дополняем их
                 # популярными треками, исключая уже прослушанные
-                if len(recommendations) < TOP_N:
+                if len(recommendations) < top_n:
                     selected = set(recommendations)
 
                     for track in popular_tracks:
@@ -198,7 +214,7 @@ def main():
                         recommendations.append(track)
                         selected.add(track)
 
-                        if len(recommendations) == TOP_N:
+                        if len(recommendations) == top_n:
                             break
 
                 out.write(json.dumps({
@@ -210,7 +226,7 @@ def main():
                 f"Обработано пользователей: {end}/{len(users)}"
             )
 
-    print("Готово:", OUTPUT_PATH)
+    print("Готово:", args.output)
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ class Experiment:
     def __init__(self, name: str, split: Split):
         self.name = name
         self.split = split
-        self.hash = mmh3.hash(self.name)
+        self.hash = mmh3.hash(self.name, signed=False)
 
     def assign(self, user: int) -> Treatment:
         user_hash = mmh3.hash(str(user), self.hash, False)
